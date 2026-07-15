@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Systems Assignment — Protocol Architecture Summary</title>
+  <style>
+    body { font-family: 'Segoe UI', Arial, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 24px; color: #222; line-height: 1.7; }
+    h1 { color: #1a3a5c; border-bottom: 3px solid #1a3a5c; padding-bottom: 8px; }
+    h2 { color: #2563a8; margin-top: 36px; }
+    h3 { color: #444; }
+    code, pre { background: #f4f4f4; border-radius: 4px; font-family: 'Courier New', monospace; font-size: 0.95em; }
+    code { padding: 2px 6px; }
+    pre { padding: 14px 18px; overflow-x: auto; border-left: 4px solid #2563a8; }
+    table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+    th { background: #1a3a5c; color: #fff; padding: 10px 14px; text-align: left; }
+    td { padding: 9px 14px; border-bottom: 1px solid #ddd; }
+    tr:nth-child(even) td { background: #f9f9f9; }
+    .valid   { color: #16a34a; font-weight: bold; }
+    .invalid { color: #dc2626; font-weight: bold; }
+    .box { background: #eef4ff; border: 1px solid #bcd; border-radius: 6px; padding: 14px 18px; margin: 18px 0; }
+    .warn { background: #fff8e1; border: 1px solid #f0c040; border-radius: 6px; padding: 14px 18px; margin: 18px 0; }
+    diagram { display: block; }
+  </style>
+</head>
+<body>
+
+<h1>Protocol Architecture Summary</h1>
+<p><strong>Assignment:</strong> Reliable Real-Time Audio Transport over a Hostile UDP Relay<br/>
+<strong>Student:</strong> 23MF3IM07<br/>
+<strong>Grading delay_ms:</strong> <code>200</code></p>
+
+<hr/>
+
+<h2>1. Problem Statement</h2>
+<p>
+  A real-time audio stream emits one 160-byte frame every 20 ms (50 fps).
+  Frames must be delivered to a playout buffer within a strict wall-clock deadline:
+  <code>t<sub>0</sub> + delay_ms + seq × 20 ms</code>.
+  The network path passes through a hostile relay that randomly <strong>drops</strong>,
+  <strong>delays</strong>, and <strong>duplicates</strong> packets.
+  Constraints:
+</p>
+<ul>
+  <li>Deadline-miss rate ≤ 1 %</li>
+  <li>Bandwidth overhead ≤ 2.0× raw payload bytes</li>
+  <li>Lower <code>delay_ms</code> wins (score is playout delay)</li>
+</ul>
+
+<hr/>
+
+<h2>2. Network Model (Profile A)</h2>
+<table>
+  <tr><th>Parameter</th><th>Value</th></tr>
+  <tr><td>One-way packet loss</td><td>2 % (random, i.i.d.)</td></tr>
+  <tr><td>Per-packet relay delay</td><td>Uniform [10 ms, 40 ms]</td></tr>
+  <tr><td>Duplication probability</td><td>0.5 %</td></tr>
+</table>
+<p>
+  With 1,500 frames per 30-second run, the relay drops ~30 packets, delays all
+  others by up to 40 ms, and duplicates ~7 packets.
+</p>
+
+<hr/>
+
+<h2>3. Protocol Design</h2>
+
+<h3>3.1 Choice: FEC vs. ARQ</h3>
+<p>
+  Two standard approaches exist for loss recovery on a real-time link:
+</p>
+<ul>
+  <li><strong>ARQ (Automatic Repeat reQuest):</strong> Receiver detects a gap,
+      sends a NACK, sender retransmits. Requires one full round-trip before
+      recovery. Minimum RTT on Profile A ≈ 2 × 10 ms = 20 ms, but the relay
+      can impose up to 40 ms per hop → RTT up to 80 ms. Recovery cannot be
+      guaranteed within a tight deadline.</li>
+  <li><strong>FEC (Forward Error Correction):</strong> Sender embeds redundant
+      data proactively. Recovery is instantaneous at the receiver — no round
+      trip. Costs bandwidth rather than time.</li>
+</ul>
+<div class="box">
+  <strong>Decision:</strong> FEC was chosen. With a 200 ms playout window and
+  up to 40 ms relay delay, there is no time budget for a retransmission
+  round-trip. FEC recovers dropped packets within one frame interval (20 ms).
+</div>
+
+<h3>3.2 Wire Format</h3>
+
+<p><strong>FEC packet (324 bytes) — sent for 9 out of every 10 frames:</strong></p>
+<pre>
+ 0        3  4                163  164               323
+ +--------+--+------------------+---+------------------+
+ | seq_N  |  |  payload_N       |   |  payload_{N-1}   |
+ | 4 bytes|  |  160 bytes       |   |  160 bytes       |
+ +--------+--+------------------+---+------------------+
+</pre>
+
+<p><strong>Plain packet (164 bytes) — sent every 10th frame (overhead control):</strong></p>
+<pre>
+ 0        3  4                163
+ +--------+--+------------------+
+ | seq_N  |  |  payload_N       |
+ | 4 bytes|  |  160 bytes       |
+ +--------+--+------------------+
+</pre>
+
+<h3>3.3 Overhead Calculation</h3>
+<pre>
+Raw payload bytes  = 1500 frames × 160 B = 240,000 B
+FEC packets sent   = 1350 × 324 B        = 437,400 B
+Plain packets sent =  150 × 164 B        =  24,600 B
+Total uplink bytes                        = 462,000 B
+Overhead ratio     = 462,000 / 240,000   = 1.925×  ✓ (cap = 2.0×)
+</pre>
+
+<h3>3.4 Sender Logic (<code>sender.c</code>)</h3>
+<ol>
+  <li>Bind to port <code>47010</code> — receives frames from the harness source at <code>t<sub>0</sub> + seq × 20 ms</code>.</li>
+  <li>Read each 164-byte frame (<code>4B seq + 160B payload</code>).</li>
+  <li>If <code>seq % 10 != 0</code> and a previous payload exists, construct a 324-byte FEC packet and send to relay port <code>47001</code>.</li>
+  <li>Otherwise, send the plain 164-byte frame.</li>
+  <li>Save the current payload as <code>prev_payload</code> for the next iteration.</li>
+</ol>
+<p>Socket buffers enlarged to 4 MB (<code>SO_RCVBUF</code>, <code>SO_SNDBUF</code>) to absorb burst releases from the relay's delay heap.</p>
+
+<h3>3.5 Receiver Logic (<code>receiver.c</code>)</h3>
+<ol>
+  <li>Bind to port <code>47002</code> — receives packets from the relay.</li>
+  <li>On each packet: extract <code>seq_N</code>.</li>
+  <li>If <code>seen[seq_N] == 0</code>: mark seen, forward 164 bytes to player port <code>47020</code>.</li>
+  <li>If packet is 324 bytes and <code>seq_N &gt; 0</code>: attempt FEC recovery of <code>seq_{N-1}</code>.
+      If <code>seen[seq_{N-1}] == 0</code>: reconstruct frame, mark seen, forward to player.</li>
+</ol>
+<p>The <code>seen[]</code> bitmask (4096 entries) prevents double-delivery to the player, correctly handling relay duplicates.</p>
+
+<hr/>
+
+<h2>4. System Architecture Diagram</h2>
+<pre>
+  Harness Source                                          Harness Player
+  (endpoints.py)                                         (endpoints.py)
+       |                                                       ^
+       | frame i @ t0 + i*20ms                                |
+       | [4B seq][160B payload]  port 47010                   | port 47020
+       v                                                       |
+  +-----------+  FEC packet (324B) or plain (164B)  +----------+----------+
+  |  sender.c |  ---------------------------------> |  relay.py (hostile) |
+  |  port 47010|  port 47001                        |  drops / delays /   |
+  +-----------+                                     |  duplicates pkts    |
+                                                    +----------+----------+
+                                                               |
+                                               port 47002      |
+                                                               v
+                                                       +---------------+
+                                                       |  receiver.c   |
+                                                       |  seen[] dedup |
+                                                       |  FEC recovery |
+                                                       +-------+-------+
+                                                               |
+                                                        port 47020
+                                                               |
+                                                       Harness Player
+</pre>
+
+<hr/>
+
+<h2>5. Experiment Log Summary</h2>
+<table>
+  <tr><th>#</th><th>delay_ms</th><th>Miss %</th><th>Overhead</th><th>Result</th><th>Key Change</th></tr>
+  <tr>
+    <td>1</td><td>60</td><td>13.73%</td><td>1.02×</td>
+    <td class="invalid">INVALID</td>
+    <td>Baseline — send once, no redundancy. Relay drops permanently lost.</td>
+  </tr>
+  <tr>
+    <td>2</td><td>60</td><td>12.13%</td><td>2.02×</td>
+    <td class="invalid">INVALID</td>
+    <td>Added FEC (every packet). Overhead exceeded 2.0× cap.</td>
+  </tr>
+  <tr>
+    <td>3</td><td>200</td><td>11.73%</td><td>1.93×</td>
+    <td class="invalid">INVALID</td>
+    <td>FEC on 90% of packets. Overhead fixed, but <code>usleep</code> in receiver caused stalls.</td>
+  </tr>
+  <tr>
+    <td>4</td><td>200</td><td>0.27%</td><td>1.93×</td>
+    <td class="valid">VALID ✓</td>
+    <td>Removed <code>usleep</code>. Added <code>seen[]</code> dedup bitmask. Socket buffers enlarged to 4 MB.</td>
+  </tr>
+</table>
+
+<hr/>
+
+<h2>6. Design Trade-offs &amp; Edge Cases</h2>
+<table>
+  <tr><th>Scenario</th><th>Behaviour</th></tr>
+  <tr><td>Two consecutive packets dropped</td><td>FEC cannot recover seq N if seq N+1 is also dropped. At 2% loss, P(both) ≈ 0.04% — statistically rare.</td></tr>
+  <tr><td>Every 10th packet (plain, no FEC)</td><td>If dropped, unrecoverable. Occurs on 10% of frames. A future improvement would use a 2-frame FEC window.</td></tr>
+  <tr><td>Relay duplicates</td><td>Handled by <code>seen[]</code> bitmask — duplicate arrivals are silently discarded.</td></tr>
+  <tr><td>Run duration &gt; 82 s</td><td><code>seen[]</code> is sized MAX_FRAMES=4096 = 82 s of frames. Longer runs need modular indexing.</td></tr>
+  <tr><td>Profile B (unseen)</td><td>FEC depth-1 handles up to 2% isolated loss well. Burst loss profiles or higher loss rates may require depth-2 FEC or ARQ hybrid.</td></tr>
+</table>
+
+<hr/>
+
+<h2>7. Files Submitted</h2>
+<table>
+  <tr><th>File</th><th>Purpose</th><th>May Modify?</th></tr>
+  <tr><td><code>sender.c</code></td><td>FEC sender implementation</td><td>Yes (student)</td></tr>
+  <tr><td><code>receiver.c</code></td><td>FEC receiver + dedup implementation</td><td>Yes (student)</td></tr>
+  <tr><td><code>Makefile</code></td><td>Build rules for sender and receiver</td><td>Yes (student)</td></tr>
+  <tr><td><code>RUNLOG.md</code></td><td>Experiment log — every run recorded</td><td>Yes (student)</td></tr>
+  <tr><td><code>NOTES.md</code></td><td>Design summary, grading delay, edge cases</td><td>Yes (student)</td></tr>
+  <tr><td><code>SUMMARY.html</code></td><td>Architectural summary (this document)</td><td>Yes (student)</td></tr>
+  <tr><td><code>relay.py</code>, <code>endpoints.py</code>, <code>run.py</code>, <code>score.py</code>, <code>common.py</code></td><td>Harness — grading uses original copies</td><td><strong>No</strong></td></tr>
+  <tr><td><code>profiles/</code></td><td>Network profiles for the relay</td><td><strong>No</strong></td></tr>
+</table>
+
+<hr/>
+<p style="color:#888; font-size:0.9em;">Generated by AI assistant as required by the assignment specification. Student: 23MF3IM07.</p>
+
+</body>
+</html>

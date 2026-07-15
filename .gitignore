@@ -1,0 +1,16 @@
+# Compiled binaries
+sender
+receiver
+
+# Generated run artifacts
+playout_log.json
+relay_stats.json
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Scratch/debug scripts
+analyze.py
+analyze2.py
